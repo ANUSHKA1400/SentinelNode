@@ -1,6 +1,16 @@
 const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 const path = require('path');
+const fs = require('fs');
+
+// Log path for Fail2ban log stream
+const LOG_FILE = path.join(__dirname, '../logs/sentinel-fail2ban.log');
+if (!fs.existsSync(path.dirname(LOG_FILE))) {
+  fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+}
+
+// In-memory IP tracking map for sliding-window rate limiting
+const requestCounts = new Map();
 
 // Magic-byte signatures for raw binary file validation (Session 3)
 const MAGIC_BYTES = {
@@ -8,6 +18,11 @@ const MAGIC_BYTES = {
   'image/png':  [0x89, 0x50, 0x4E, 0x47],
   'application/pdf': [0x25, 0x50, 0x44, 0x46]
 };
+
+// Reconnaissance paths monitored by Honeypot (Session 8)
+const HONEYPOT_PATHS = [
+  '/.env', '/.git/config', '/admin/config', '/wp-admin', '/phpmyadmin', '/backup.sql'
+];
 
 const sentinel = {
   // 1. Cookie & Session Hardening (Sessions 1 & 5)
@@ -108,6 +123,60 @@ const sentinel = {
       referenceId: errorId,
       message: "An unexpected error occurred. Internal stack traces and backend paths redacted."
     });
+  },
+
+  // 7. Active Honeypot Decoy & Fail2ban Logger (Session 8)
+  honeypotGuard: (req, res, next) => {
+    const normalizedPath = req.path.toLowerCase();
+    if (HONEYPOT_PATHS.includes(normalizedPath)) {
+      const clientIp = req.ip || req.connection.remoteAddress;
+      const timestamp = new Date().toISOString();
+      const logEntry = `[${timestamp}] FAIL2BAN_ALERT IP=${clientIp} PATH=${req.path} METHOD=${req.method}\n`;
+
+      fs.appendFile(LOG_FILE, logEntry, (err) => {
+        if (err) console.error('Honeypot log error:', err);
+      });
+
+      return res.status(404).send('Not Found');
+    }
+    next();
+  },
+
+  // 8. Zero-Dependency Sliding-Window Rate Limiter (Session 8)
+  rateLimiter: (windowMs = 60000, maxRequests = 100) => {
+    return (req, res, next) => {
+      const clientIp = req.ip || req.connection.remoteAddress;
+      const now = Date.now();
+
+      if (!requestCounts.has(clientIp)) requestCounts.set(clientIp, []);
+      const timestamps = requestCounts.get(clientIp);
+      const validTimestamps = timestamps.filter(t => now - t < windowMs);
+
+      if (validTimestamps.length >= maxRequests) {
+        return res.status(429).json({
+          error: "Too Many Requests",
+          message: "Sliding window rate limit exceeded."
+        });
+      }
+
+      validTimestamps.push(now);
+      requestCounts.set(clientIp, validTimestamps);
+      next();
+    };
+  },
+
+  // 9. Least Privilege Role-Based Access Control (Sessions 2 & 4)
+  requireRole: (allowedRoles = []) => {
+    return (req, res, next) => {
+      const userRole = req.user ? req.user.role : 'guest';
+      if (!allowedRoles.includes(userRole)) {
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Access denied: Insufficient privileges."
+        });
+      }
+      next();
+    };
   }
 };
 
