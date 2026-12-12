@@ -1,0 +1,2 @@
+Set-Content -Path .gitignore -Value "node_modules/`n.env`n*.log"
+node_modules
